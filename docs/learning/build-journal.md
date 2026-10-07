@@ -185,3 +185,35 @@
   - `tests/notification-open-transition.test.ts`: verify invalid state transitions are blocked before mutation.
   - `docs/learning/flow-traces.md`: verify the documented flows still match the real function names and files.
 - Junior reviewer trap: Treating docs and tests as secondary polish instead of checking whether they capture the load-bearing risks accurately.
+
+## Post-build review addendum
+
+A later line-by-line review checked the reviewer-focus bullets above against the code. This section records the outcome. The history above is left unchanged.
+
+### Slice 1
+- *"verify `NotificationDelivery` includes lock and retry metadata"*: **Present.** `attemptCount`, `maxAttempts`, `availableAt`, `lockedAt`, `lockedBy` (`schema.prisma:144-151`). Whether the code *uses* them correctly is the Slice 3 question.
+- *"verify `requireApiSession()` rejects before business logic"*: **Holds** (`session.ts:85-98`). *"signed cookie payload contains only trusted fields"*: holds for integrity. But the role in the payload is trusted for 7 days without a database re-check, so a demotion does not take effect until the token expires.
+
+### Slice 2
+- *"verify the transaction boundary around batch creation and the `SKIPPED` delivery handling"*: **Holds**, with two gaps. Duplicate `channels` cause a unique-constraint 500 instead of a 400. All-`SKIPPED` notifications are never rolled up, so they stay `QUEUED`.
+- *"verify viewer scoping happens in the repository query itself"*: **Holds** for the list (`notificationRepository.ts:66-70`). It is enforced by an inline role comparison rather than the permission matrix.
+- Missed in this slice: the detail query returns the full recipient row, including `passwordHash` (`notificationRepository.ts:108-112`). The list query in the same file uses a narrow `select` (lines 74-80), so the safe pattern was already in the file.
+
+### Slice 3
+- *"verify `claimDueDeliveries()` is atomic and lease-aware"*: **Atomic yes. Lease-aware no.** The stale-lock predicate (`deliveryRepository.ts:28`) can never select a crashed row, because crashed rows are `PROCESSING` and the status filter excludes that status (lines 22-26).
+- *"verify rate-limit increments are atomic under concurrent workers"*: **The increment is atomic. The decision is wrong.** The capped `CASE` plus `sentCount <= limit` admits every request (`rateLimitRepository.ts:49-61`).
+- *"verify permanent failure, retry, and rate-limit deferral all end in the correct persisted states"*: **Permanent failure: yes. Retry: no** (it never exhausts, because `markDeliveryDeferred()` does not increment `attemptCount`). **Rate-limit deferral: unreachable.**
+- The slice's own junior trap, *"Approving a retry loop without asking how duplicate sends are prevented"*: duplicate sends are possible when a database write fails after a successful send (`workerService.ts:65-113`), and `providerMessageId` is random, so a duplicate cannot be detected.
+
+### Slice 4
+- *"verify writes are audited and user ownership is explicit"*: **Holds** for preferences (`preferenceService.ts:47-63`). Note that the opt-in defaults shown to users disagree with the ones the batch builder applies when no row exists.
+- *"verify admin enforcement happens server-side"*: **Holds** and is tested.
+
+### Slice 5
+- The tests listed exist and assert what their names describe. They were not executed in this review, because no dependencies are installed in this checkout. None of them exercises the worker, the rate limiter, or the claim SQL, which is where the defects are.
+
+### Decision follow-up: Async queue architecture
+The decision record says a senior "worries about lease expiry, worker concurrency, and future dead-letter strategy". The review confirms that all three are open:
+- **Lease expiry** is not implemented as recovery (gap 3 in `docs/architecture/README.md`).
+- **Worker concurrency** is safe for claiming but unchecked for outcome writes, which do not verify `lockedBy`.
+- **Dead-letter.** Terminal `FAILED` rows are the closest thing to one. They are only reachable for permanent errors today.
